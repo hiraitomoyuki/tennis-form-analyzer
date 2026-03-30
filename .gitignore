@@ -1,0 +1,4 @@
+backend/temp_frames/
+backend/temp_videos/
+backend/__pycache__/
+*.pyc
