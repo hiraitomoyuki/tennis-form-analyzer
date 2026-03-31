@@ -118,7 +118,220 @@ def _extract_keypoints(landmarks):
     }
 
 
-def process_video(video_path: str, interval_sec: float = 0.5, prefix: str = "") -> list[dict]:
+def _emit_progress(callback, stage, current, total):
+    if not callback:
+        return
+    callback(stage, current, total)
+
+
+def get_video_stats(video_path: str) -> dict:
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError("Could not open the uploaded video.")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    duration_sec = total_frames / fps if fps > 0 else 0.0
+    cap.release()
+    return {
+        "fps": fps,
+        "total_frames": total_frames,
+        "duration_sec": round(duration_sec, 2),
+    }
+
+
+def scan_video(video_path: str, interval_sec: float = 0.5, progress_callback=None) -> list[dict]:
+    ensure_model()
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError("Could not open the uploaded video.")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_interval = max(1, int(fps * interval_sec))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    total_samples = max(1, (total_frames + frame_interval - 1) // frame_interval) if total_frames else 1
+
+    base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+    options = vision.PoseLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+
+    results = []
+    frame_idx = 0
+    sample_idx = 0
+
+    with vision.PoseLandmarker.create_from_options(options) as detector:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if frame_idx % frame_interval == 0:
+                ts_ms = int((frame_idx / fps) * 1000)
+                ts_sec = round(frame_idx / fps, 2)
+
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                det = detector.detect_for_video(mp_image, ts_ms)
+
+                lm_data = {
+                    "left_wrist": None,
+                    "right_wrist": None,
+                    "right_elbow": None,
+                    "keypoints": {},
+                }
+
+                if det.pose_landmarks:
+                    lms = det.pose_landmarks[0]
+                    keypoints = _extract_keypoints(lms)
+                    lm_data = {
+                        "left_wrist": keypoints["left_wrist"],
+                        "right_wrist": keypoints["right_wrist"],
+                        "right_elbow": keypoints["right_elbow"],
+                        "keypoints": keypoints,
+                    }
+
+                results.append({
+                    "sample_idx": sample_idx,
+                    "source_frame_idx": frame_idx,
+                    "timestamp": ts_sec,
+                    **lm_data,
+                })
+                _emit_progress(progress_callback, "動画全体を走査中", sample_idx + 1, total_samples)
+                sample_idx += 1
+
+            frame_idx += 1
+
+    cap.release()
+    return results
+
+
+def render_selected_samples(
+    video_path: str,
+    interval_sec: float = 0.5,
+    selected_sample_idxs: list[int] | None = None,
+    prefix: str = "",
+    progress_callback=None,
+) -> list[dict]:
+    ensure_model()
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError("Could not open the uploaded video.")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_interval = max(1, int(fps * interval_sec))
+    selected_set = set(selected_sample_idxs or [])
+    total_target = max(1, len(selected_set)) if selected_set else 1
+
+    base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+    options = vision.PoseLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+
+    results = []
+    frame_idx = 0
+    sample_idx = 0
+    last_kept_sample_idx = None
+    left_trail = deque(maxlen=TRAIL_LEN)
+    right_trail = deque(maxlen=TRAIL_LEN)
+
+    with vision.PoseLandmarker.create_from_options(options) as detector:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if frame_idx % frame_interval == 0:
+                should_keep = not selected_set or sample_idx in selected_set
+                if should_keep:
+                    if last_kept_sample_idx is None or sample_idx - last_kept_sample_idx > 1:
+                        left_trail.clear()
+                        right_trail.clear()
+                    last_kept_sample_idx = sample_idx
+
+                    ts_ms = int((frame_idx / fps) * 1000)
+                    ts_sec = round(frame_idx / fps, 2)
+                    h, w = frame.shape[:2]
+
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    det = detector.detect_for_video(mp_image, ts_ms)
+
+                    lm_data = {
+                        "left_wrist": None,
+                        "right_wrist": None,
+                        "right_elbow": None,
+                        "keypoints": {},
+                    }
+
+                    if det.pose_landmarks:
+                        lms = det.pose_landmarks[0]
+                        lw = lms[LM_LEFT_WRIST]
+                        rw = lms[LM_RIGHT_WRIST]
+
+                        lw_pt = (int(lw.x * w), int(lw.y * h))
+                        rw_pt = (int(rw.x * w), int(rw.y * h))
+                        left_trail.append(lw_pt)
+                        right_trail.append(rw_pt)
+
+                        keypoints = _extract_keypoints(lms)
+                        lm_data = {
+                            "left_wrist": keypoints["left_wrist"],
+                            "right_wrist": keypoints["right_wrist"],
+                            "right_elbow": keypoints["right_elbow"],
+                            "keypoints": keypoints,
+                        }
+
+                        ov = frame.copy()
+                        _draw_skeleton(ov, lms, h, w)
+                        _draw_trail(ov, list(left_trail), COLOR_LEFT)
+                        _draw_trail(ov, list(right_trail), COLOR_RIGHT)
+
+                        sk = np.full((h, w, 3), BG_DARK, dtype=np.uint8)
+                        _draw_skeleton(sk, lms, h, w)
+                        _draw_trail(sk, list(left_trail), COLOR_LEFT)
+                        _draw_trail(sk, list(right_trail), COLOR_RIGHT)
+                    else:
+                        ov = frame.copy()
+                        sk = np.full((h, w, 3), BG_DARK, dtype=np.uint8)
+
+                    uid = f"{prefix}{uuid.uuid4().hex[:8]}"
+                    fn_ov = f"ov_{uid}.jpg"
+                    fn_sk = f"sk_{uid}.jpg"
+                    fn_raw = f"rw_{uid}.jpg"
+                    cv2.imwrite(os.path.join(FRAMES_DIR, fn_ov), ov)
+                    cv2.imwrite(os.path.join(FRAMES_DIR, fn_sk), sk)
+                    cv2.imwrite(os.path.join(FRAMES_DIR, fn_raw), frame)
+
+                    results.append({
+                        "sample_idx": sample_idx,
+                        "source_frame_idx": frame_idx,
+                        "fn_overlay": fn_ov,
+                        "fn_skeleton": fn_sk,
+                        "fn_raw": fn_raw,
+                        "timestamp": ts_sec,
+                        **lm_data,
+                    })
+                    _emit_progress(progress_callback, "スイング区間を描画中", len(results), total_target)
+                sample_idx += 1
+
+            frame_idx += 1
+
+    cap.release()
+    return results
+
+
+def process_video(video_path: str, interval_sec: float = 0.5, prefix: str = "", progress_callback=None) -> list[dict]:
     """
     動画を処理して2種類のフレーム画像を生成する。
       - overlay   : 元映像 + 骨格 + 手首軌跡
@@ -133,6 +346,8 @@ def process_video(video_path: str, interval_sec: float = 0.5, prefix: str = "") 
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     frame_interval = max(1, int(fps * interval_sec))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    total_samples = max(1, (total_frames + frame_interval - 1) // frame_interval) if total_frames else 1
 
     base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
     options = vision.PoseLandmarkerOptions(
@@ -219,6 +434,7 @@ def process_video(video_path: str, interval_sec: float = 0.5, prefix: str = "") 
                     "timestamp":   ts_sec,
                     **lm_data,
                 })
+                _emit_progress(progress_callback, "フレームを描画中", len(results), total_samples)
 
             frame_idx += 1
 
